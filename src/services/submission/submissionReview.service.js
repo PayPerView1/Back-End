@@ -1,9 +1,4 @@
 // src/services/submission/submissionReview.service.js
-// المالك: المسار ب — منطق مراجعة التسليمات (المعلن والأدمن) + الاعتماد التلقائي.
-// المرجع: API_CONTRACT_Sprint5.md §6
-//
-// ⚠️ لا يعتمد على T3 (submissionDto / submissionGuards) — يبني الـ response مباشرة.
-
 const mongoose = require('mongoose');
 const Submission = require('../../models/submission');
 const Campaign = require('../../models/campaign');
@@ -12,17 +7,13 @@ const { parsePagination, buildPageMeta } = require('../../utils/paginate.utils')
 const {
   notifyCreatorApproved,
   notifyCreatorRejected,
+  notifyCreatorEditsRequested,
   notifyBrandNewSubmission,
 } = require('./submissionNotifications.service');
 
 // ============================================
 // Helpers
 // ============================================
-
-/**
- * يتحول status المخزّن → displayStatus محسوب
- * (مطابق لـ API Contract §2)
- */
 const computeDisplayStatus = (s) => {
   if (s.status === 'WITHDRAWN') return 'WITHDRAWN';
   if (s.status === 'APPROVED') return 'APPROVED';
@@ -38,11 +29,13 @@ const computeDisplayStatus = (s) => {
     if (s.advertiserReview && s.advertiserReview.status === 'PENDING') {
       return 'AWAITING_ADVERTISER';
     }
+    if (s.advertiserReview && s.advertiserReview.status === 'CHANGES_REQUESTED') {
+      return 'CHANGES_REQUESTED';
+    }
   }
   return s.status;
 };
 
-/** يحوّل submission document → response shape (بدون Dto خارجي) */
 const toSubmissionListItem = (s, { includeCreator = false } = {}) => {
   const campaign = s.campaignId && typeof s.campaignId === 'object' ? s.campaignId : null;
   const advertiser =
@@ -74,6 +67,12 @@ const toSubmissionListItem = (s, { includeCreator = false } = {}) => {
     attempt: s.attempt || 1,
     submittedAt: s.submittedAt,
     reviewDeadlineAt: s.reviewDeadlineAt || null,
+    preview: {
+      caption: s.caption || s.postUrl || 'Preview caption',
+      thumbnailUrl: s.thumbnailUrl || null,
+    },
+    checks: s.aiReview?.checks || [],
+    summary: s.aiReview?.summary || { total: 0, passed: 0, failed: 0, needsReview: 0 },
   };
 
   if (includeCreator && s.creatorId && typeof s.creatorId === 'object') {
@@ -86,10 +85,16 @@ const toSubmissionListItem = (s, { includeCreator = false } = {}) => {
     };
   }
 
+  if (s.adminReview) {
+    base.manualReview = {
+      reasonCode: s.adminReview.reasonCode || null,
+      queuedAt: s.adminReview.queuedAt || null,
+    };
+  }
+
   return base;
 };
 
-/** يحوّل displayStatus → MongoDB filter */
 const displayStatusToFilter = (displayStatus) => {
   switch (displayStatus) {
     case 'PROCESSING':
@@ -106,6 +111,12 @@ const displayStatusToFilter = (displayStatus) => {
       return {
         status: 'UNDER_REVIEW',
         'advertiserReview.status': 'PENDING',
+        'adminReview.queuedAt': null,
+      };
+    case 'CHANGES_REQUESTED':
+      return {
+        status: 'UNDER_REVIEW',
+        'advertiserReview.status': 'CHANGES_REQUESTED',
       };
     case 'APPROVED':
       return { status: 'APPROVED' };
@@ -118,7 +129,6 @@ const displayStatusToFilter = (displayStatus) => {
   }
 };
 
-/** يحمّل حملة ويتحقق إنه المستخدم صاحبها */
 const loadOwnedCampaign = async (campaignId, advertiserId) => {
   if (!mongoose.Types.ObjectId.isValid(campaignId)) {
     throw new AppError('Campaign not found', 'NOT_FOUND');
@@ -148,14 +158,15 @@ const getCampaignSubmissions = async (campaignId, advertiserId, filters = {}) =>
 
   const query = { campaignId: campaign._id };
 
-  if (displayStatus !== 'ALL') {
+  if (displayStatus === 'ALL') {
+    query.status = { $nin: ['SUBMITTED'] }; 
+    query['adminReview.queuedAt'] = null; 
+    query.$or = [
+      { 'adminReview.queuedAt': null },
+      { 'adminReview.decidedAt': { $ne: null } }
+    ];
+  } else {
     Object.assign(query, displayStatusToFilter(displayStatus));
-  }
-
-  // ⚠️ PROCESSING و MANUAL_REVIEW لا تُعرض للمعلن
-  if (!displayStatus || displayStatus === 'AWAITING_ADVERTISER') {
-    query.status = 'UNDER_REVIEW';
-    query['advertiserReview.status'] = 'PENDING';
   }
 
   const [submissions, total] = await Promise.all([
@@ -212,7 +223,6 @@ const reviewSubmission = async (submissionId, advertiserId, { decision, note }) 
     throw new AppError('This campaign is currently suspended', 'CAMPAIGN_SUSPENDED');
   }
 
-  // يجب أن تكون في مرحلة AWAITING_ADVERTISER
   const displayStatus = computeDisplayStatus(submission);
   if (displayStatus !== 'AWAITING_ADVERTISER') {
     throw new AppError('Submission is not awaiting your review', 'SUBMISSION_ALREADY_REVIEWED');
@@ -220,8 +230,8 @@ const reviewSubmission = async (submissionId, advertiserId, { decision, note }) 
 
   const now = new Date();
 
+  // APPROVE
   if (decision === 'APPROVE') {
-    // تحديث شرطي
     const updated = await Submission.findOneAndUpdate(
       {
         _id: submission._id,
@@ -231,6 +241,7 @@ const reviewSubmission = async (submissionId, advertiserId, { decision, note }) 
       {
         $set: {
           status: 'APPROVED',
+          approvedAt: now,
           reviewedAt: now,
           'advertiserReview.status': 'APPROVED',
           'advertiserReview.reviewedAt': now,
@@ -245,19 +256,13 @@ const reviewSubmission = async (submissionId, advertiserId, { decision, note }) 
       throw new AppError('Submission is not awaiting your review', 'SUBMISSION_ALREADY_REVIEWED');
     }
 
-    // +1 ذرّياً على stats.totalApprovedVideos
     await Campaign.updateOne(
       { _id: campaign._id },
       { $inc: { 'stats.totalApprovedVideos': 1 } }
     );
 
-    // إشعار للمبدع
     try {
-      await notifyCreatorApproved(submission.creatorId, {
-        campaignId: campaign._id.toString(),
-        submissionId: submission._id.toString(),
-        auto: false,
-      });
+      await notifyCreatorApproved(updated, campaign, { auto: false });
     } catch (err) {
       console.error('[submissionReview.service] notify approved failed:', err.message);
     }
@@ -266,6 +271,48 @@ const reviewSubmission = async (submissionId, advertiserId, { decision, note }) 
       id: updated._id,
       status: 'APPROVED',
       displayStatus: 'APPROVED',
+      reviewedAt: now,
+    };
+  }
+
+  // REQUEST_EDITS
+  if (decision === 'REQUEST_EDITS') {
+    const updated = await Submission.findOneAndUpdate(
+      {
+        _id: submission._id,
+        status: 'UNDER_REVIEW',
+        'advertiserReview.status': 'PENDING',
+      },
+      {
+        $set: {
+          status: 'REJECTED',
+          rejectedBy: 'ADVERTISER',
+          reviewedAt: now,
+          linkLocked: false,
+          'advertiserReview.status': 'CHANGES_REQUESTED',
+          'advertiserReview.reviewedAt': now,
+          'advertiserReview.reviewedBy': advertiserId,
+          'advertiserReview.note': note,
+          rejectionReasons: [{ code: 'EDITS_REQUESTED', note: note || null }],
+        },
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      throw new AppError('Submission is not awaiting your review', 'SUBMISSION_ALREADY_REVIEWED');
+    }
+
+    try {
+      await notifyCreatorEditsRequested(updated, campaign, { note });
+    } catch (err) {
+      console.error('[submissionReview.service] notify edits requested failed:', err.message);
+    }
+
+    return {
+      id: updated._id,
+      status: 'REJECTED',
+      displayStatus: 'CHANGES_REQUESTED',
       reviewedAt: now,
     };
   }
@@ -297,11 +344,7 @@ const reviewSubmission = async (submissionId, advertiserId, { decision, note }) 
   }
 
   try {
-    await notifyCreatorRejected(submission.creatorId, {
-      campaignId: campaign._id.toString(),
-      submissionId: submission._id.toString(),
-      note,
-    });
+    await notifyCreatorRejected(updated, campaign, { note });
   } catch (err) {
     console.error('[submissionReview.service] notify rejected failed:', err.message);
   }
@@ -312,6 +355,104 @@ const reviewSubmission = async (submissionId, advertiserId, { decision, note }) 
     displayStatus: 'REJECTED',
     reviewedAt: now,
   };
+};
+
+// ============================================
+// 2.1 Bulk Approve & Bulk Review
+// ============================================
+const bulkApproveSubmissions = async (campaignId, advertiserId, submissionIds) => {
+  const campaign = await loadOwnedCampaign(campaignId, advertiserId);
+  
+  const submissions = await Submission.find({
+    _id: { $in: submissionIds },
+    campaignId: campaign._id,
+    status: 'UNDER_REVIEW',
+    'advertiserReview.status': 'PENDING',
+  }).populate('creatorId', 'fullName email');
+
+  if (submissions.length !== submissionIds.length) {
+    throw new AppError('Some submissions are not awaiting review', 'SUBMISSION_ALREADY_REVIEWED');
+  }
+
+  const now = new Date();
+  const ids = submissions.map(s => s._id);
+
+  await Submission.updateMany(
+    { _id: { $in: ids } },
+    {
+      $set: {
+        status: 'APPROVED',
+        approvedAt: now,
+        reviewedAt: now,
+        'advertiserReview.status': 'APPROVED',
+        'advertiserReview.reviewedAt': now,
+        'advertiserReview.reviewedBy': advertiserId,
+      },
+    }
+  );
+
+  await Campaign.updateOne(
+    { _id: campaign._id },
+    { $inc: { 'stats.totalApprovedVideos': ids.length } }
+  );
+
+  for (const sub of submissions) {
+    try {
+      await notifyCreatorApproved(sub, campaign, { auto: false });
+    } catch (err) {
+      console.error('[submissionReview.service] bulk approve notify failed:', err.message);
+    }
+  }
+
+  return { approvedCount: ids.length };
+};
+
+const bulkReviewSubmissions = async (campaignId, advertiserId, { submissionIds, decision, note }) => {
+  const campaign = await loadOwnedCampaign(campaignId, advertiserId);
+
+  if (decision === 'APPROVE') {
+    return bulkApproveSubmissions(campaignId, advertiserId, submissionIds);
+  }
+
+  const submissions = await Submission.find({
+    _id: { $in: submissionIds },
+    campaignId: campaign._id,
+    status: 'UNDER_REVIEW',
+    'advertiserReview.status': 'PENDING',
+  }).populate('creatorId', 'fullName email');
+
+  if (submissions.length !== submissionIds.length) {
+    throw new AppError('Some submissions are not awaiting review', 'SUBMISSION_ALREADY_REVIEWED');
+  }
+
+  const now = new Date();
+  const ids = submissions.map(s => s._id);
+
+  await Submission.updateMany(
+    { _id: { $in: ids } },
+    {
+      $set: {
+        status: 'REJECTED',
+        rejectedBy: 'ADVERTISER',
+        reviewedAt: now,
+        linkLocked: false,
+        'advertiserReview.status': 'REJECTED',
+        'advertiserReview.reviewedAt': now,
+        'advertiserReview.reviewedBy': advertiserId,
+        'advertiserReview.note': note,
+      },
+    }
+  );
+
+  for (const sub of submissions) {
+    try {
+      await notifyCreatorRejected(sub, campaign, { note });
+    } catch (err) {
+      console.error('[submissionReview.service] bulk reject notify failed:', err.message);
+    }
+  }
+
+  return { rejectedCount: ids.length };
 };
 
 // ============================================
@@ -327,11 +468,12 @@ const getManualReviewQueue = async (filters = {}) => {
     status: 'UNDER_REVIEW',
     'adminReview.queuedAt': { $ne: null },
     'adminReview.decidedAt': null,
+    'adminReview.decision': null,
   };
 
   const [submissions, total] = await Promise.all([
     Submission.find(query)
-      .sort({ 'adminReview.queuedAt': 1 }) // الأقدم أولاً
+      .sort({ 'adminReview.queuedAt': 1 })
       .skip(skip)
       .limit(perPage)
       .populate('campaignId', 'name advertiserId')
@@ -340,13 +482,7 @@ const getManualReviewQueue = async (filters = {}) => {
     Submission.countDocuments(query),
   ]);
 
-  const data = submissions.map((s) => ({
-    ...toSubmissionListItem(s, { includeCreator: true }),
-    manualReview: {
-      reasonCode: s.adminReview?.reasonCode || null,
-      queuedAt: s.adminReview?.queuedAt || null,
-    },
-  }));
+  const data = submissions.map((s) => toSubmissionListItem(s, { includeCreator: true }));
 
   return {
     data,
@@ -374,14 +510,11 @@ const decideManualReview = async (submissionId, adminId, { decision, note }) => 
 
   const now = new Date();
 
+  // APPROVE
   if (decision === 'APPROVE') {
-    // نقل لمرحلة المعلن
     const deadline = new Date(
       now.getTime() +
-        (parseInt(process.env.SUBMISSION_REVIEW_DEADLINE_HOURS, 10) || 24) *
-          60 *
-          60 *
-          1000
+        (parseInt(process.env.SUBMISSION_REVIEW_DEADLINE_HOURS, 10) || 24) * 60 * 60 * 1000
     );
 
     const updated = await Submission.findOneAndUpdate(
@@ -389,11 +522,13 @@ const decideManualReview = async (submissionId, adminId, { decision, note }) => 
         _id: submission._id,
         status: 'UNDER_REVIEW',
         'adminReview.queuedAt': { $ne: null },
-        'adminReview.decidedAt': null,
+        'adminReview.decision': null,
       },
       {
         $set: {
+          'adminReview.decision': 'APPROVE',
           'adminReview.decidedAt': now,
+          'adminReview.reviewedAt': now,
           'adminReview.decidedBy': adminId,
           'adminReview.note': note || null,
           'advertiserReview.status': 'PENDING',
@@ -407,14 +542,10 @@ const decideManualReview = async (submissionId, adminId, { decision, note }) => 
       throw new AppError('Submission is not in manual review', 'SUBMISSION_ALREADY_REVIEWED');
     }
 
-    // إشعار المعلن (NEW_SUBMISSION)
     const campaign = submission.campaignId;
     if (campaign) {
       try {
-        await notifyBrandNewSubmission(campaign.advertiserId, {
-          campaignId: campaign._id.toString(),
-          submissionId: submission._id.toString(),
-        });
+        await notifyBrandNewSubmission(updated, campaign);
       } catch (err) {
         console.error('[submissionReview.service] notify brand failed:', err.message);
       }
@@ -434,7 +565,7 @@ const decideManualReview = async (submissionId, adminId, { decision, note }) => 
       _id: submission._id,
       status: 'UNDER_REVIEW',
       'adminReview.queuedAt': { $ne: null },
-      'adminReview.decidedAt': null,
+      'adminReview.decision': null,
     },
     {
       $set: {
@@ -442,7 +573,9 @@ const decideManualReview = async (submissionId, adminId, { decision, note }) => 
         rejectedBy: 'ADMIN',
         reviewedAt: now,
         linkLocked: false,
+        'adminReview.decision': 'REJECT',
         'adminReview.decidedAt': now,
+        'adminReview.reviewedAt': now,
         'adminReview.decidedBy': adminId,
         'adminReview.note': note,
       },
@@ -455,11 +588,7 @@ const decideManualReview = async (submissionId, adminId, { decision, note }) => 
   }
 
   try {
-    await notifyCreatorRejected(submission.creatorId, {
-      campaignId: submission.campaignId?._id?.toString(),
-      submissionId: submission._id.toString(),
-      note,
-    });
+    await notifyCreatorRejected(updated, submission.campaignId, { note });
   } catch (err) {
     console.error('[submissionReview.service] notify rejected failed:', err.message);
   }
@@ -473,12 +602,8 @@ const decideManualReview = async (submissionId, adminId, { decision, note }) => 
 };
 
 // ============================================
-// 5. autoApproveDueSubmissions — يُستدعى من الـ job
+// 5. autoApproveDueSubmissions
 // ============================================
-/**
- * يعتمد تلقائياً كل التسليمات التي تجاوزت reviewDeadlineAt
- * @returns {Promise<{ processed: number, approved: number }>}
- */
 const autoApproveDueSubmissions = async () => {
   if (process.env.ENABLE_SUBMISSION_AUTO_APPROVE === 'false') {
     return { processed: 0, approved: 0 };
@@ -490,6 +615,10 @@ const autoApproveDueSubmissions = async () => {
     status: 'UNDER_REVIEW',
     'advertiserReview.status': 'PENDING',
     reviewDeadlineAt: { $lte: now },
+    $or: [
+      { 'adminReview.queuedAt': null },
+      { 'adminReview.decision': 'APPROVE' },
+    ],
   })
     .populate('campaignId', 'advertiserId')
     .populate('creatorId', 'fullName email')
@@ -504,10 +633,15 @@ const autoApproveDueSubmissions = async () => {
         status: 'UNDER_REVIEW',
         'advertiserReview.status': 'PENDING',
         reviewDeadlineAt: { $lte: now },
+        $or: [
+          { 'adminReview.queuedAt': null },
+          { 'adminReview.decision': 'APPROVE' },
+        ],
       },
       {
         $set: {
           status: 'APPROVED',
+          approvedAt: now,
           reviewedAt: now,
           'advertiserReview.status': 'AUTO_APPROVED',
           'advertiserReview.reviewedAt': now,
@@ -519,7 +653,6 @@ const autoApproveDueSubmissions = async () => {
     if (updated) {
       approved += 1;
 
-      // +1 على stats
       if (s.campaignId) {
         await Campaign.updateOne(
           { _id: s.campaignId._id },
@@ -528,11 +661,7 @@ const autoApproveDueSubmissions = async () => {
       }
 
       try {
-        await notifyCreatorApproved(s.creatorId, {
-          campaignId: s.campaignId?._id?.toString(),
-          submissionId: s._id.toString(),
-          auto: true,
-        });
+        await notifyCreatorApproved(updated, s.campaignId, { auto: true });
       } catch (err) {
         console.error('[submissionReview.service] auto-approve notify failed:', err.message);
       }
@@ -545,10 +674,11 @@ const autoApproveDueSubmissions = async () => {
 module.exports = {
   getCampaignSubmissions,
   reviewSubmission,
+  bulkApproveSubmissions,
+  bulkReviewSubmissions,
   getManualReviewQueue,
   decideManualReview,
   autoApproveDueSubmissions,
-  // exports helpers for reuse
   computeDisplayStatus,
   toSubmissionListItem,
   displayStatusToFilter,
