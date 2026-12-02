@@ -66,12 +66,15 @@ const runAiPerformanceNotifications = async (now = new Date()) => {
 
       const dropPercent = Math.round((1 - recentAverage / previousAverage) * 100);
       const endKey = new Date(end.getTime() - 86400000).toISOString().slice(0, 10);
+      
+      // ← التصحيح: استخدمنا القيمة النصية المباشرة
       const created = await notifyUserOnce(campaign.advertiserId, {
-        type: NOTIFICATION_TYPE.AI_PERFORMANCE_ALERT,
+        type: 'AI_PERFORMANCE_ALERT', 
         title: 'Campaign views have dropped',
         message: `Validated views for "${String(campaign.name || 'your campaign').slice(0, 100)}" fell by about ${dropPercent}% compared with the previous seven-day period. This is a performance alert, not a fraud finding.`,
         data: { campaignId, kind: 'VALIDATED_VIEW_DROP', dropPercent, periodEnd: endKey },
       }, `AI_VIEW_DROP:${campaignId}:${endKey}`);
+      
       if (created) notified += 1;
     }
     return { scanned: campaigns.length, notified };

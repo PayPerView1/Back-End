@@ -33,6 +33,7 @@ const notificationRoutes       = require('./routes/notification/notification.rou
 const materialRoutes        = require('./routes/material/material.routes');
 const submissionRoutes      = require('./routes/submission/submission.routes');
 const submissionAdminRoutes = require('./routes/admin/submissionAdmin.routes');
+const submissionViewsRoutes = require('./routes/submission/submissionViews.routes'); // ← إضافة جديدة
 
 // ⚠️ [جديد - PR #38] - مسارات المالية للمبدع
 const creatorFinanceRoutes = require('./routes/creator/creatorFinance.routes'); 
@@ -92,6 +93,7 @@ app.use('/api/v1/notifications', notificationRoutes);
 // Material & Submission routes
 app.use('/api/v1', materialRoutes);
 app.use('/api/v1', submissionRoutes);
+app.use('/api/v1', submissionViewsRoutes); // ← إضافة جديدة
 
 // ==========================================
 // مسارات الـ Campaigns 
